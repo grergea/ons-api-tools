@@ -12,6 +12,15 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
+# ONS and CDNW edges are reached through per-domain prefixed names. Both must
+# serve the same certificate; the service domain itself may also resolve to other
+# CDNs, so it is reported but not required.
+TARGETS = (
+    ("ONS", ".58.wskam.com", True),
+    ("CDNW", ".cdn90.com", True),
+    ("service", "", False),
+)
+
 # System resolver plus public ones: CDN DNS can answer differently per resolver
 DEFAULT_RESOLVERS = (None, "8.8.8.8", "1.1.1.1")
 _RECORD_TYPES = ("A", "AAAA")
@@ -79,9 +88,13 @@ def verify_host(
     ips: Optional[list] = None,
     fetch: Callable = fetch_served_fingerprint,
     resolvers: tuple = DEFAULT_RESOLVERS,
+    resolve_host: Optional[str] = None,
 ) -> dict:
-    """Compare what every IP of host serves with the expected fingerprint."""
-    ips = resolve_ips(host, resolvers) if ips is None else ips
+    """Compare what every IP serves (SNI host) with the expected fingerprint.
+
+    IPs come from resolve_host when given (e.g. host + ".58.wskam.com"), else host.
+    """
+    ips = resolve_ips(resolve_host or host, resolvers) if ips is None else ips
     with ThreadPoolExecutor(max_workers=8) as pool:
         served = dict(zip(ips, pool.map(lambda ip: fetch(ip, host), ips)))
 
@@ -99,4 +112,16 @@ def verify_host(
         "mismatched": mismatched,
         "unreachable": unreachable,
         "ips": ips,
+        "resolve_host": resolve_host or host,
     }
+
+
+def verify_all(host: str, expected_fingerprint: str, **kwargs) -> list:
+    """verify_host for the ONS, CDNW and service-domain IP sets of host."""
+    results = []
+    for label, suffix, required in TARGETS:
+        result = verify_host(
+            host, expected_fingerprint, resolve_host=host + suffix, **kwargs
+        )
+        results.append({**result, "label": label, "required": required})
+    return results

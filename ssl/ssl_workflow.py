@@ -13,11 +13,13 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -782,8 +784,160 @@ def preflight_certificate(
     return {"success": True, "info": info, "domains": domains}
 
 
+# --- Certificate naming and HTTPS state ---
+
+# ONS names a new certificate after the uploaded file's basename and ignores the
+# requested name, so generic file names (fullchain.pem) become the ONS name.
+_GENERIC_CERT_NAMES = {
+    "fullchain", "cert", "certificate", "chain", "bundle", "server", "privkey", "key",
+}  # fmt: skip
+
+
+def check_ssl_file_name(name: str) -> Optional[str]:
+    """Return an error message if name is unsuitable as an ONS certificate name."""
+    if not name or name != name.strip():
+        return "ssl-file-name is empty or has surrounding whitespace"
+    if "/" in name or "\\" in name or name.startswith("."):
+        return f"ssl-file-name '{name}' must be a plain name, not a path"
+    if name.lower() in _GENERIC_CERT_NAMES:
+        return (
+            f"ssl-file-name '{name}' is too generic and collides with other "
+            "certificates; use the primary domain (e.g. www.example.com)"
+        )
+    return None
+
+
+@contextmanager
+def named_upload_files(ssl_cert: str, ssl_key: str, ssl_file_name: str):
+    """Yield copies of cert/key named <ssl_file_name>.pem/.key for the upload.
+
+    ONS derives the registered name from the uploaded cert file's basename.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        cert_copy = Path(tmp) / f"{ssl_file_name}.pem"
+        key_copy = Path(tmp) / f"{ssl_file_name}.key"
+        shutil.copyfile(ssl_cert, cert_copy)
+        shutil.copyfile(ssl_key, key_copy)
+        key_copy.chmod(0o600)
+        yield str(cert_copy), str(key_copy)
+
+
+def get_https_enabled(domain: str, auth: dict) -> Optional[bool]:
+    """Whether HTTPS is ON for the domain; None if it cannot be determined."""
+    if domain.startswith("*."):
+        return None
+    import requests
+    import ssl_api_manager as manager
+
+    payload = {
+        "api_request": {
+            "common": {"id": auth["id"], "cloud_key_value": auth["api_key"]},
+            "data": {"domain": domain},
+        }
+    }
+    try:
+        response = requests.post(
+            manager.API_URLS["domain_info"], json=payload, timeout=60
+        )
+        info = response.json().get("api_response", {})
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+    if info.get("result_code") != "200":
+        return None
+    enabled = info.get("data", {}).get("https_enabled")
+    return enabled if isinstance(enabled, bool) else None
+
+
+_HTTPS_SETTLE_ATTEMPTS = 6
+_HTTPS_SETTLE_WAIT_SECONDS = 10
+
+
+def ensure_https(
+    domain: str, auth: dict, https: str = "on", http2: str = "off"
+) -> dict:
+    """Check the domain's HTTPS state and switch it only when it differs.
+
+    Order matters (see docs/cert-https-order_ko.html): turn ON after the
+    certificate is linked, turn OFF before releasing it.
+    """
+    want = https == "on"
+    state = get_https_enabled(domain, auth)
+    label = "ON" if state else "OFF" if state is False else "unknown"
+    print(f"  {domain}: HTTPS currently {label}, target {https.upper()}")
+    if state is want:
+        print_success(f"{domain}: already HTTPS {https.upper()}, no change")
+        return {"success": True, "changed": False}
+
+    base = ["--domain", domain, *_auth_args(auth)]
+    for sub, extra in (
+        ("https-staging", ["--https", https, "--http2", http2]),
+        ("https-deploy", []),
+    ):
+        result = run_manager_command([sub, *base, *extra])
+        if not result["success"]:
+            return {"success": False, "step": sub}
+
+    for attempt in range(1, _HTTPS_SETTLE_ATTEMPTS + 1):
+        if get_https_enabled(domain, auth) is want:
+            print_success(f"{domain}: HTTPS {https.upper()} applied (HTTP/2 {http2})")
+            return {"success": True, "changed": True}
+        if attempt < _HTTPS_SETTLE_ATTEMPTS:
+            time.sleep(_HTTPS_SETTLE_WAIT_SECONDS)
+    print_warning(
+        f"{domain}: https-deploy succeeded but https_enabled has not flipped yet "
+        "(it can lag about 20s); re-check with the 'https' command"
+    )
+    return {"success": True, "changed": True, "settled": False}
+
+
+def workflow_https(
+    domain_list: str, https: str, http2: str = "off", auth: dict = None
+) -> dict:
+    """Check and set HTTPS ON/OFF for each domain in a comma-separated list."""
+    auth = auth or get_auth_params()
+    domains = [d.strip() for d in domain_list.split(",") if d.strip()]
+    if not domains:
+        print_error("No domain given")
+        return {"success": False, "step": 0}
+    print_step(1, 1, f"HTTPS {https.upper()} for {len(domains)} domain(s)")
+    for domain in domains:
+        result = ensure_https(domain, auth, https, http2)
+        if not result["success"]:
+            return {**result, "step": 1}
+    return {"success": True}
+
+
 _LIVE_CHECK_ATTEMPTS = 3
 _LIVE_CHECK_WAIT_SECONDS = 20
+
+
+def _verify_targets(host: str, cert_info: dict) -> list:
+    """ONS, CDNW and service-domain results for one host."""
+    return live_verify.verify_all(host, cert_info["fingerprint"])
+
+
+def _required_ok(results: list) -> bool:
+    """ONS and CDNW IP sets must all match; the service domain is informational."""
+    return all(r["ok"] for r in results if r.get("required", True))
+
+
+def _print_live_results(results: list, serial: str) -> None:
+    for r in results:
+        label = r.get("label", "")
+        required = r.get("required", True)
+        note = "" if required else " (informational, may include other CDNs)"
+        print(
+            f"  [{label}] {r.get('resolve_host', r['host'])}: {r['matched']}/{r['total']} IPs "
+            f"serve serial {serial}{note}"
+        )
+        print(f"    checked: {', '.join(r['ips']) or '(no IPs resolved)'}")
+        for ip, fp in r["mismatched"].items():
+            log = print_error if required else print_warning
+            log(f"    {ip} serves a different certificate ({fp})")
+        for ip in r["unreachable"]:
+            print_warning(f"    {ip} unreachable on 443")
+        if required and r["total"] == 0:
+            print_error(f"    {r.get('resolve_host', r['host'])} resolved no IPs")
 
 
 def post_deploy_live_check(domains: list, cert_info: dict) -> dict:
@@ -795,10 +949,8 @@ def post_deploy_live_check(domains: list, cert_info: dict) -> dict:
 
     results = []
     for attempt in range(1, _LIVE_CHECK_ATTEMPTS + 1):
-        results = [
-            live_verify.verify_host(h, cert_info["fingerprint"]) for h in hosts
-        ]
-        if all(r["ok"] for r in results) or attempt == _LIVE_CHECK_ATTEMPTS:
+        results = [r for h in hosts for r in _verify_targets(h, cert_info)]
+        if _required_ok(results) or attempt == _LIVE_CHECK_ATTEMPTS:
             break
         print_warning(
             f"Edge not fully updated (attempt {attempt}/{_LIVE_CHECK_ATTEMPTS}), "
@@ -807,13 +959,8 @@ def post_deploy_live_check(domains: list, cert_info: dict) -> dict:
         time.sleep(_LIVE_CHECK_WAIT_SECONDS)
 
     print("\nLive check (IPs returned by the queried resolvers):")
-    for r in results:
-        print(f"  {r['host']}: {r['matched']}/{r['total']} IPs serve serial {cert_info['serial']}")
-        for ip, fp in r["mismatched"].items():
-            print_error(f"    {ip} serves a different certificate ({fp})")
-        for ip in r["unreachable"]:
-            print_warning(f"    {ip} unreachable on 443")
-    ok = all(r["ok"] for r in results)
+    _print_live_results(results, cert_info["serial"])
+    ok = _required_ok(results)
     if not ok:
         print_error("Live check failed: the certificate is deployed but not served everywhere yet")
     return {"success": ok, "step": 4}
@@ -832,44 +979,69 @@ def workflow_new_cert(
     skip_verify: bool = False,
     auto_deploy: bool = True,
     skip_live_verify: bool = False,
+    enable_https: bool = False,
+    http2: str = "off",
 ) -> dict:
     """
     Workflow for new certificate registration.
 
     Steps:
-        0. pre-flight: identify the certificate from its contents, check SAN
-        1. staging-deploy
-        2. lookup --verify (if not skipped)
+        0. pre-flight: validate the name, identify the certificate from its
+           contents, check SAN, read each domain's HTTPS state
+        1. staging-deploy (files uploaded under <ssl_file_name>.pem/.key)
+        2. lookup --verify (skipped while every domain has HTTPS OFF, because
+           the staging node then serves its default certificate)
         3. deploy (if auto_deploy)
-        4. live check of every resolved edge IP (if deployed and not skipped)
+        4. HTTPS ON for domains still OFF (if enable_https)
+        5. live check of every HTTPS ON edge IP (if deployed and not skipped)
     """
     auth = auth or get_auth_params()
+    name_error = check_ssl_file_name(ssl_file_name)
+    if name_error:
+        print_error(name_error)
+        return {"success": False, "step": 0}
+
+    do_https = auto_deploy and enable_https
     do_live = auto_deploy and not skip_live_verify
-    steps = (3 if auto_deploy else 2) + (1 if do_live else 0)
+    steps = (3 if auto_deploy else 2) + (1 if do_https else 0) + (1 if do_live else 0)
 
     requested = [d.strip() for d in (domain_list or "").split(",") if d.strip()]
+    if enable_https and not requested:
+        print_error("--enable-https needs --domain-list (the domains to turn ON)")
+        return {"success": False, "step": 0}
+    if enable_https and not auto_deploy:
+        print_warning("--enable-https ignored: --no-auto-deploy leaves the cert unlinked")
     preflight = preflight_certificate(ssl_cert, ssl_file_name, auth, requested)
     if not preflight["success"]:
         return preflight
     memo = memo or default_memo(preflight["info"])
 
+    hosts = [d for d in requested if not d.startswith("*.")]
+    https_state = {h: get_https_enabled(h, auth) for h in hosts}
+    if hosts:
+        print("\nHTTPS state before upload:")
+        for h, st in https_state.items():
+            print(f"  {h}: {'ON' if st else 'OFF' if st is False else 'unknown'}")
+    all_off = bool(hosts) and all(st is False for st in https_state.values())
+
     # Step 1: Staging Deploy
     print_step(1, steps, f"Deploying new certificate to staging: {ssl_file_name}")
 
-    cmd = [
-        "staging-deploy",
-        *_auth_args(auth),
-        "--ssl-cert",
-        ssl_cert,
-        "--ssl-key",
-        ssl_key,
-    ]
-    if domain_list:
-        cmd.extend(["--domain-list", domain_list])
-    if memo:
-        cmd.extend(["--memo", memo])
+    with named_upload_files(ssl_cert, ssl_key, ssl_file_name) as (up_cert, up_key):
+        cmd = [
+            "staging-deploy",
+            *_auth_args(auth),
+            "--ssl-cert",
+            up_cert,
+            "--ssl-key",
+            up_key,
+        ]
+        if domain_list:
+            cmd.extend(["--domain-list", domain_list])
+        if memo:
+            cmd.extend(["--memo", memo])
 
-    result = run_manager_command(cmd)
+        result = run_manager_command(cmd)
     if not result["success"]:
         return {"success": False, "step": 1}
 
@@ -879,12 +1051,25 @@ def workflow_new_cert(
         return {"success": False, "step": 1, "error": api_resp}
 
     print_success("Staging deployment successful")
-    ssl_file_name = api_resp.get("data", {}).get("ssl_file_name", ssl_file_name)
+    registered_name = api_resp.get("data", {}).get("ssl_file_name", ssl_file_name)
+    if registered_name != ssl_file_name:
+        print_warning(
+            f"ONS registered the certificate as '{registered_name}', "
+            f"not '{ssl_file_name}'"
+        )
+    ssl_file_name = registered_name
 
     # Step 2: Verify
     verify_result = {}
     if skip_verify:
         print_step(2, steps, "Skipping verification")
+    elif all_off:
+        print_step(2, steps, "Skipping staging verification")
+        print_warning(
+            "HTTPS is OFF for every domain, so the staging node serves its default "
+            "certificate. The served certificate is checked at the live check after "
+            "HTTPS ON instead"
+        )
     else:
         print_step(2, steps, "Verifying certificate on staging")
 
@@ -904,11 +1089,33 @@ def workflow_new_cert(
     else:
         print_warning("Auto-deploy skipped. Run 'deploy' command manually when ready.")
 
+    # Step 4: HTTPS ON (check state first, change only what differs)
+    if do_https:
+        print_step(4, steps if not do_live else steps - 1, "Checking HTTPS state")
+        for h in hosts:
+            https_result = ensure_https(h, auth, "on", http2)
+            if not https_result["success"]:
+                return {**https_result, "ssl_file_name": ssl_file_name}
+            https_state[h] = True
+        wildcards = [d for d in requested if d.startswith("*.")]
+        if wildcards:
+            print_warning(
+                f"HTTPS not checked for wildcard domain(s): {', '.join(wildcards)}"
+            )
+
     if do_live:
-        print_step(4, steps, "Checking edge IPs serve the new certificate")
-        live = post_deploy_live_check(preflight["domains"], preflight["info"])
-        if not live["success"]:
-            return {**live, "ssl_file_name": ssl_file_name}
+        print_step(steps, steps, "Checking edge IPs serve the new certificate")
+        live_hosts = [h for h in hosts if https_state.get(h) is not False]
+        if requested and not live_hosts:
+            print_warning(
+                "HTTPS is OFF for every domain; edge check skipped. After turning "
+                "HTTPS ON, run 'verify-live'"
+            )
+        else:
+            target = live_hosts or preflight["domains"]
+            live = post_deploy_live_check(target, preflight["info"])
+            if not live["success"]:
+                return {**live, "ssl_file_name": ssl_file_name}
 
     return {
         "success": True,
@@ -1563,15 +1770,9 @@ def _run_verify_live(args) -> dict:
 
 def post_deploy_live_check_once(hosts: list, cert_info: dict) -> dict:
     """Single-pass live check (no retry) for the standalone verify-live command."""
-    results = [live_verify.verify_host(h, cert_info["fingerprint"]) for h in hosts]
-    for r in results:
-        print(f"{r['host']}: {r['matched']}/{r['total']} IPs match")
-        print(f"  checked: {', '.join(r['ips']) or '(no IPs resolved)'}")
-        for ip, fp in r["mismatched"].items():
-            print_error(f"  {ip} serves a different certificate ({fp})")
-        for ip in r["unreachable"]:
-            print_warning(f"  {ip} unreachable on 443")
-    return {"success": all(r["ok"] for r in results), "step": 1}
+    results = [r for h in hosts for r in _verify_targets(h, cert_info)]
+    _print_live_results(results, cert_info["serial"])
+    return {"success": _required_ok(results), "step": 1}
 
 
 # --- Argument Parser ---
@@ -1663,6 +1864,18 @@ Examples:
         action="store_true",
         help="Skip the post-deploy check of edge IPs",
     )
+    parser_new.add_argument(
+        "--enable-https",
+        dest="enable_https",
+        action="store_true",
+        help="After deploy, turn HTTPS ON for each --domain-list domain that is still OFF",
+    )
+    parser_new.add_argument(
+        "--http2",
+        choices=["on", "off"],
+        default="off",
+        help="HTTP/2 setting applied with --enable-https (default: off)",
+    )
 
     def _run_new(args):
         ssl_cert, ssl_key = _resolve_cert_key_args(args)
@@ -1676,6 +1889,8 @@ Examples:
             skip_verify=args.skip_verify,
             auto_deploy=not args.no_auto_deploy,
             skip_live_verify=args.skip_live_verify,
+            enable_https=args.enable_https,
+            http2=args.http2,
         )
 
     parser_new.set_defaults(func=_run_new)
@@ -1911,6 +2126,33 @@ Examples:
     parser_live.set_defaults(func=_run_verify_live)
 
     # --- lookup command ---
+    parser_https = subparsers.add_parser(
+        "https",
+        help="Check and set domain HTTPS ON/OFF (changes only when it differs)",
+        parents=[auth_parser],
+    )
+    parser_https.add_argument(
+        "--domain-list", dest="domain_list", required=True,
+        help="Comma-separated list of domains",
+    )  # fmt: skip
+    parser_https.add_argument(
+        "--https", choices=["on", "off"], default="on", help="Target HTTPS state"
+    )
+    parser_https.add_argument(
+        "--http2",
+        choices=["on", "off"],
+        default="off",
+        help="HTTP/2 setting sent with the change (default: off)",
+    )
+    parser_https.set_defaults(
+        func=lambda args: workflow_https(
+            args.domain_list,
+            args.https,
+            args.http2,
+            get_auth_params(args.id, args.api_key),
+        )
+    )
+
     parser_lookup = subparsers.add_parser(
         "lookup", help="Lookup SSL certificate information", parents=[auth_parser]
     )

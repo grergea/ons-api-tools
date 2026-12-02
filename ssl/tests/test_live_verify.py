@@ -62,5 +62,38 @@ class VerifyHostTests(unittest.TestCase):
         self.assertEqual(result["total"], 0)
 
 
+class VerifyAllTests(unittest.TestCase):
+    def test_resolves_ons_cdnw_and_service_names_but_sni_stays_the_host(self):
+        resolved, sni = [], []
+        ip_sets = {
+            "live.example.com.58.wskam.com": ["192.0.2.1"],
+            "live.example.com.cdn90.com": ["192.0.2.2"],
+            "live.example.com": ["192.0.2.3"],
+        }
+
+        def fake_resolve(name, resolvers=lv.DEFAULT_RESOLVERS):
+            resolved.append(name)
+            return ip_sets[name]
+
+        def fake_fetch(ip, host):
+            sni.append(host)
+            return FP_NEW if ip != "192.0.2.3" else FP_OLD
+
+        orig = lv.resolve_ips
+        lv.resolve_ips = fake_resolve
+        try:
+            results = lv.verify_all("live.example.com", FP_NEW, fetch=fake_fetch)
+        finally:
+            lv.resolve_ips = orig
+
+        self.assertEqual(resolved, list(ip_sets))
+        self.assertEqual(set(sni), {"live.example.com"})
+        by_label = {r["label"]: r for r in results}
+        self.assertTrue(by_label["ONS"]["ok"] and by_label["ONS"]["required"])
+        self.assertTrue(by_label["CDNW"]["ok"] and by_label["CDNW"]["required"])
+        self.assertFalse(by_label["service"]["ok"])
+        self.assertFalse(by_label["service"]["required"])
+
+
 if __name__ == "__main__":
     unittest.main()

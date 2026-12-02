@@ -78,7 +78,7 @@ class RenewWorkflowTests(unittest.TestCase):
 
         self.assertTrue(result["success"])
         self.assertEqual(self.calls, ["staging-update", "deploy"])
-        live.assert_called_once()
+        self.assertEqual(live.call_count, 3)
 
     def test_memo_defaults_from_certificate_content(self):
         sent = []
@@ -148,19 +148,20 @@ class NewWorkflowTests(unittest.TestCase):
                 side_effect=lambda c: (calls.append(c[0]), OK)[1],
             ),
             mock.patch.object(wf, "wait_for_staged_cert", return_value=_staged()),
+            mock.patch.object(wf, "get_https_enabled", return_value=True),
             mock.patch.object(wf.live_verify, "verify_host", return_value=live) as v,
         ):  # fmt: skip
             result = wf.workflow_new_cert(
                 "t",
                 str(cert),
-                "/k.pem",
+                str(cert.parent / "k.pem"),
                 domain_list="a.example.com",
                 auth={"id": "a", "api_key": "k"},
             )
 
         self.assertTrue(result["success"])
         self.assertEqual(calls, ["staging-deploy", "deploy"])
-        v.assert_called_once()
+        self.assertEqual(v.call_count, 3)
 
     def test_uncovered_domain_list_stops_before_staging(self):
         cert = _make_cert("DNS:*.example.com")
@@ -178,6 +179,116 @@ class NewWorkflowTests(unittest.TestCase):
 
         self.assertFalse(result["success"])
         self.assertEqual(calls, [])
+
+
+AUTH = {"id": "a", "api_key": "k"}
+
+
+class NewNamingAndHttpsTests(unittest.TestCase):
+    def setUp(self):
+        self.cert = _make_cert("DNS:*.example.com")
+        self.key = str(self.cert.parent / "k.pem")
+        self.sent = []
+
+        def manager(cmd):
+            self.sent.append(cmd)
+            return OK
+
+        for p in (
+            mock.patch.object(wf, "run_manager_command", side_effect=manager),
+            mock.patch.object(wf, "wait_for_staged_cert", return_value=_staged()),
+            mock.patch.object(wf.time, "sleep"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _live_ok(self):
+        return mock.patch.object(
+            wf.live_verify, "verify_host",
+            return_value={
+                "host": "a.example.com", "ok": True, "total": 1, "matched": 1,
+                "mismatched": {}, "unreachable": [], "ips": ["192.0.2.1"],
+            },
+        )  # fmt: skip
+
+    def test_generic_name_is_rejected_before_any_call(self):
+        result = wf.workflow_new_cert(
+            "fullchain", str(self.cert), self.key,
+            domain_list="a.example.com", auth=AUTH,
+        )  # fmt: skip
+        self.assertFalse(result["success"])
+        self.assertEqual(self.sent, [])
+
+    def test_upload_uses_copies_named_after_ssl_file_name(self):
+        with (
+            mock.patch.object(wf, "get_https_enabled", return_value=True),
+            self._live_ok(),
+        ):
+            wf.workflow_new_cert(
+                "a.example.com", str(self.cert), self.key,
+                domain_list="a.example.com", auth=AUTH,
+            )  # fmt: skip
+        cmd = self.sent[0]
+        self.assertEqual(Path(cmd[cmd.index("--ssl-cert") + 1]).name, "a.example.com.pem")
+        self.assertEqual(Path(cmd[cmd.index("--ssl-key") + 1]).name, "a.example.com.key")
+
+    def test_https_off_skips_staging_verify_and_turns_https_on(self):
+        states = iter([False, False, True])
+        with (
+            mock.patch.object(wf, "get_https_enabled", side_effect=lambda d, a: next(states)),
+            mock.patch.object(wf, "verify_staged_cert") as verify,
+            self._live_ok() as live,
+        ):  # fmt: skip
+            result = wf.workflow_new_cert(
+                "a.example.com", str(self.cert), self.key,
+                domain_list="a.example.com", auth=AUTH, enable_https=True,
+            )  # fmt: skip
+        self.assertTrue(result["success"])
+        verify.assert_not_called()
+        self.assertEqual(
+            [c[0] for c in self.sent],
+            ["staging-deploy", "deploy", "https-staging", "https-deploy"],
+        )
+        self.assertEqual(live.call_count, 3)
+
+    def test_https_already_on_changes_nothing(self):
+        with mock.patch.object(wf, "get_https_enabled", return_value=True):
+            result = wf.ensure_https("a.example.com", AUTH, "on")
+        self.assertTrue(result["success"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.sent, [])
+
+    def test_https_off_without_enable_skips_live_check(self):
+        with (
+            mock.patch.object(wf, "get_https_enabled", return_value=False),
+            self._live_ok() as live,
+        ):
+            result = wf.workflow_new_cert(
+                "a.example.com", str(self.cert), self.key,
+                domain_list="a.example.com", auth=AUTH,
+            )  # fmt: skip
+        self.assertTrue(result["success"])
+        live.assert_not_called()
+
+    def test_enable_https_requires_domain_list(self):
+        result = wf.workflow_new_cert(
+            "a.example.com", str(self.cert), self.key, auth=AUTH, enable_https=True
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(self.sent, [])
+
+
+class RequiredLiveGroupsTests(unittest.TestCase):
+    def _r(self, label, ok, required=True):
+        return {"label": label, "ok": ok, "required": required}
+
+    def test_service_domain_mismatch_does_not_fail(self):
+        results = [self._r("ONS", True), self._r("CDNW", True), self._r("service", False, False)]
+        self.assertTrue(wf._required_ok(results))
+
+    def test_cdnw_mismatch_fails(self):
+        results = [self._r("ONS", True), self._r("CDNW", False), self._r("service", True, False)]
+        self.assertFalse(wf._required_ok(results))
 
 
 if __name__ == "__main__":

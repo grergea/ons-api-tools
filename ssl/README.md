@@ -33,6 +33,8 @@ export ONS_SSL_KEY_PASSWORD="<키 암호>"   # 또는 --ssl-key-password 로 매
 
 `new`/`renew`/`domains` 워크플로우는 내부적으로 `staging-* → lookup --verify → deploy` 순서로 실행되며, 검증만 하고 최종 배포는 나중에 하려면 `--no-auto-deploy`를 붙입니다.
 
+`new`의 `--ssl-file-name`은 ONS 등록명이 됩니다. ONS가 업로드 파일명으로 등록명을 정하므로 `<이름>.pem`/`<이름>.key` 복사본으로 올리며, `fullchain` 같은 범용 이름은 거부합니다.
+
 ### Commands
 
 | 명령 | 용도 |
@@ -40,6 +42,7 @@ export ONS_SSL_KEY_PASSWORD="<키 암호>"   # 또는 --ssl-key-password 로 매
 | `validate --domain <도메인>` | 로컬 인증서 검증 (만료일, 키 일치, 체인) |
 | `new --ssl-file-name <이름> --domain <도메인> --domain-list "..."` | 신규 인증서 등록 |
 | `renew --ssl-file-name <이름> --domain <도메인>` | 기존 인증서 갱신 |
+| `https --domain-list "a,b" --https on` | HTTPS 상태 조회 후 다를 때만 ON/OFF (HTTP/2 기본 off) |
 | `domains --ssl-file-name <이름> --add-domain-list "..."` | 도메인 매핑 변경 |
 | `lookup --ssl-file-name <이름> --verify` | ONS CDN에서 인증서 정보 조회 |
 | `compare --domain <도메인> --ssl-file-name <이름>` | 로컬 vs ONS CDN 인증서 비교 |
@@ -80,6 +83,8 @@ python3 ssl_workflow.py list --domain example.com
 | `--api-key` | API Key | (env `ONS_API_KEY`) |
 | `--skip-verify` | 검증 단계 건너뜀 | false |
 | `--no-auto-deploy` | 최종 배포 건너뜀 | false |
+| `--enable-https` | (`new`) 배포 후 HTTPS가 꺼진 도메인만 ON | false |
+| `--http2` | (`new --enable-https`, `https`) HTTP/2 설정 | off |
 
 ### Rollback
 
